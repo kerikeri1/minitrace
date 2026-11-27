@@ -1,18 +1,20 @@
 # minitrace
 
-A minimal [`ltrace`](https://man7.org/linux/man-pages/man1/ltrace.1.html) built
+A small [`ltrace`](https://man7.org/linux/man-pages/man1/ltrace.1.html) built
 with `LD_PRELOAD`. It logs the libc calls a program makes, with their arguments
-and return values, and it does this without modifying or recompiling the program.
+and return values, without modifying or recompiling the program.
 
 ```
 $ LD_PRELOAD=./libminitrace.so ./demo
-malloc(32) = 0x5648b9a422a0
-strcpy(0x5648b9a422a0, "hello minitrace") = 0x5648b9a422a0
+malloc(32) = 0x557a900b42a0
+strcpy(0x557a900b42a0, "hello minitrace") = 0x557a900b42a0
 strlen("hello minitrace") = 15
-open("/etc/hostname", 0x0) = 3
-read(3, "vm\n", 64) = 3
+getenv("HOME") = "/root"
+fopen("/etc/hostname", "r") = 0x557a900b52e0
+fgets("vm\n", 64, 0x557a900b52e0) = 0x7fff43304c90
+socket(2, 1, 0) = 3
+connect(3, 127.0.0.1:1, 16) = -1 ECONNREFUSED
 close(3) = 0
-free(0x5648b9a422a0)
 ```
 
 ## Build and run
@@ -22,7 +24,8 @@ make
 LD_PRELOAD=./libminitrace.so <program> [args...]
 ```
 
-It works on unmodified system binaries too:
+It works on unmodified system binaries too, and the trace follows child
+processes (they inherit the preload):
 
 ```sh
 LD_PRELOAD=./libminitrace.so cat /etc/hostname
@@ -30,22 +33,51 @@ LD_PRELOAD=./libminitrace.so cat /etc/hostname
 
 ### Options
 
-Two environment variables change the behaviour:
+All options are environment variables:
 
 | Variable | Effect |
 |---|---|
 | `MINITRACE_OUT=<file>` | write the log to a file instead of stderr |
-| `MINITRACE_FILTER=a,b,c` | only trace these functions (default: all) |
+| `MINITRACE_FILTER=a,b,c` | only print these functions (default: all) |
+| `MINITRACE_TIME=1` | prefix each line with a monotonic timestamp |
+| `MINITRACE_PID=1` | prefix each line with `[pid N]` |
+| `MINITRACE_SUMMARY=1` | print a per-function call count when the program exits |
 
 ```sh
-MINITRACE_FILTER=malloc,free,open LD_PRELOAD=./libminitrace.so ./demo
+# only network and file activity, with timestamps
+MINITRACE_TIME=1 MINITRACE_FILTER=open,connect,send,recv \
+    LD_PRELOAD=./libminitrace.so ./demo
 ```
+
+The summary looks like `ltrace -c`:
+
+```
+--- minitrace summary (calls per function) ---
+  4       malloc
+  3       free
+  1       connect
+  ...
+```
+
+## What it decodes
+
+Arguments are not just printed as raw numbers where a name is clearer:
+
+- `open`/`openat` flags become `O_RDONLY|O_CREAT|O_CLOEXEC`
+- a failed syscall shows its errno, e.g. `= -1 ENOENT`
+- an IPv4 `connect` target is shown as `127.0.0.1:443`
+- strings and buffers are quoted and escaped, capped at 32 bytes
 
 ## Traced functions
 
-- memory: `malloc`, `calloc`, `realloc`, `free`
-- files: `open`, `read`, `write`, `close`
-- strings: `strlen`, `strcpy`, `strcmp`, `memcpy`
+- memory: `malloc`, `calloc`, `realloc`, `free`, `strdup`
+- strings: `strlen`, `strcpy`, `strncpy`, `strcmp`, `strncmp`, `strcat`,
+  `strchr`, `strstr`, `memcpy`, `memmove`, `memset`, `memcmp`
+- stdio: `puts`, `fopen`, `fclose`, `fgets`, `fwrite`
+- files: `open`, `open64`, `openat`, `openat64`, `read`, `write`, `close`,
+  `lseek`, `access`, `unlink`, `dup2`
+- process and env: `getpid`, `fork`, `execve`, `system`, `getenv`, `setenv`
+- network: `socket`, `connect`, `send`, `recv`
 
 ## How it works
 
@@ -66,31 +98,39 @@ returns libc's. We cache the pointer and call it.
 
 The first time we use `dlsym()` it may call `calloc` internally, before we know
 where the real `calloc` is. That would recurse forever. To avoid it, early
-allocations are served from a small static buffer (`boot_buf`) until the real
+allocations come from a small static buffer (`boot_buf`) until the real
 allocator is resolved, and freeing one of those is a no-op.
 
 ### Logging without allocating
 
 Each log line is built in a stack buffer and written out with a single `write()`.
 Using `printf` inside a hook would be a trap: it allocates, which re-enters our
-own `malloc`. A reentrancy guard (`g_in_hook`) also makes sure the calls we make
-while logging are never logged again.
+own `malloc`. A reentrancy guard (`g_in_hook`) also keeps the calls we make while
+logging from being logged again.
+
+### One list, three uses
+
+The set of traced functions is written once, as a macro, and expanded into the
+enum of indexes, the array of names, and the call counters. That keeps the three
+in sync without a separate table to maintain by hand.
 
 ## Limitations
 
-A few things minitrace cannot see, which are worth understanding:
+A few things minitrace cannot see, each worth understanding:
 
-- It only sees calls that actually go through the dynamic linker. A `strcpy`
-  with a constant string is often inlined by the compiler as a builtin, so it
-  never reaches the PLT and minitrace never sees it. The demo is built with
-  `-fno-builtin` to keep the string calls real. A statically linked binary
-  (`-static`) resolves everything at link time and cannot be hooked this way at
-  all.
-- Only the functions in the list above are hooked. The real `ltrace` discovers
-  every PLT entry on its own; here the set is written by hand.
+- It only sees calls that go through the dynamic linker. A `strcpy` with a
+  constant string is often inlined by the compiler as a builtin, so it never
+  reaches the PLT. The demo is built with `-fno-builtin` to keep those calls
+  real. A statically linked binary (`-static`) resolves everything at link time
+  and cannot be hooked this way at all.
+- The summary is printed from a library destructor, so a program that exits with
+  `_exit()` (skipping destructors) produces no summary.
+- Only the functions listed above are hooked. The real `ltrace` discovers every
+  PLT entry on its own.
 
 The same `malloc`/`free` interposition is what LD_PRELOAD heap debuggers use, and
-also what some userland rootkits use. Same mechanism, different intent.
+also what some userland rootkits use to hide files or processes. Same mechanism,
+different intent.
 
 ## Files
 
