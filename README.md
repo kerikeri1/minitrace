@@ -39,7 +39,8 @@ All options are environment variables:
 |---|---|
 | `MINITRACE_OUT=<file>` | write the log to a file instead of stderr |
 | `MINITRACE_FILTER=a,b,c` | only print these functions (default: all) |
-| `MINITRACE_TIME=1` | prefix each line with a monotonic timestamp |
+| `MINITRACE_TIME=1` | prefix each line with a monotonic timestamp and append the call duration |
+| `MINITRACE_ERRORS=1` | only show calls that failed (returned -1) |
 | `MINITRACE_PID=1` | prefix each line with `[pid N]` |
 | `MINITRACE_SUMMARY=1` | print a per-function call count when the program exits |
 
@@ -49,13 +50,13 @@ MINITRACE_TIME=1 MINITRACE_FILTER=open,connect,send,recv \
     LD_PRELOAD=./libminitrace.so ./demo
 ```
 
-The summary looks like `ltrace -c`:
+The summary looks like `ltrace -c`, with a call count and total time per function:
 
 ```
---- minitrace summary (calls per function) ---
-  4       malloc
-  3       free
-  1       connect
+--- minitrace summary ---
+  calls      time(ms)  function
+  4      0.008     malloc
+  1      0.056     connect
   ...
 ```
 
@@ -66,6 +67,8 @@ Arguments are not just printed as raw numbers where a name is clearer:
 - `open`/`openat` flags become `O_RDONLY|O_CREAT|O_CLOEXEC`
 - a failed syscall shows its errno, e.g. `= -1 ENOENT`
 - an IPv4 `connect` target is shown as `127.0.0.1:443`
+- `mmap` is shown as `PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS`
+- `kill` shows the signal name, e.g. `SIGTERM`
 - strings and buffers are quoted and escaped, capped at 32 bytes
 
 ## Traced functions
@@ -78,6 +81,7 @@ Arguments are not just printed as raw numbers where a name is clearer:
   `lseek`, `access`, `unlink`, `dup2`
 - process and env: `getpid`, `fork`, `execve`, `system`, `getenv`, `setenv`
 - network: `socket`, `connect`, `send`, `recv`
+- memory maps and signals: `mmap`, `munmap`, `kill`
 
 ## How it works
 
@@ -108,11 +112,30 @@ Using `printf` inside a hook would be a trap: it allocates, which re-enters our
 own `malloc`. A reentrancy guard (`g_in_hook`) also keeps the calls we make while
 logging from being logged again.
 
+### Measuring time without hiding nested calls
+
+Each call is timed by reading the monotonic clock right before and right after
+the real function. The timestamp is taken around the real call only, so the
+tracer's own work is not counted, and the reentrancy guard is held only while a
+line is being formatted. That way a call made from inside a traced function (for
+example the `malloc` that `fopen` does internally) is still traced instead of
+being swallowed.
+
 ### One list, three uses
 
 The set of traced functions is written once, as a macro, and expanded into the
 enum of indexes, the array of names, and the call counters. That keeps the three
 in sync without a separate table to maintain by hand.
+
+## Recording a demo
+
+To capture a terminal session as a GIF for the README, [`asciinema`](https://asciinema.org)
+plus [`agg`](https://github.com/asciinema/agg) work well:
+
+```sh
+asciinema rec demo.cast -c "LD_PRELOAD=./libminitrace.so ./demo"
+agg demo.cast demo.gif
+```
 
 ## Limitations
 
